@@ -172,3 +172,18 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Azure Functions specific
+src/local.settings.json
+permanent_agent_config.json
+
+# Azure Developer CLI
+.azure/
+
+# VS Code settings
+.vscode/settings.json
+.vscode/launch.json
+
+# Temporary files
+temp/
+tmp/

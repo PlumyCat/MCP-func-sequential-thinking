@@ -115,23 +115,6 @@ This MCP server provides two tools for sequential thinking and prompt engineerin
    - Returns complete sequential analysis with AI-generated thoughts and final answer
    - **Requires Azure OpenAI configuration (see Environment Variables section)**
 
-### Sequential Thinking Tools (NEW)
-
-4. **`build_prompt`** - Build prompts for sequential thinking analysis
-   - Parameters:
-     - `stage` (string): "initial", "intermediate", or "final"
-     - `question` (string): The question to analyze  
-     - `thoughts` (array): List of previous thoughts (JSON array)
-     - `step` (number): Current step number
-     - `totalThoughts` (number): Total number of steps
-   - Returns a structured prompt for the given analysis stage
-
-5. **`sequential_thinking`** - AI-powered sequential analysis with Azure OpenAI
-   - Parameters:
-     - `question` (string): Question to analyze step by step
-     - `estimatedThoughts` (number): Number of thinking steps (default: 5, max: 20)
-   - Returns complete sequential analysis with AI-generated thoughts and final answer
-   - **Requires Azure OpenAI configuration (see Environment Variables section)**
 
 ### Usage Examples
 
@@ -146,9 +129,187 @@ Analyze step by step: "How can I optimize database performance?"
 Build an initial prompt for analyzing: "What are the benefits of microservices?"
 ```
 
-## Environment Variables for Azure OpenAI
+## Azure AI Foundry Agent Management
 
-To use the sequential thinking tools, you need to configure Azure OpenAI credentials. Add these to your `src/local.settings.json` for local development:
+This MCP server now includes Azure AI Foundry integration, allowing you to create and manage AI agents that can use MCP tools. The agents can access all the MCP tools available in this server.
+
+### Available Agent API Endpoints
+
+#### 1. Create Agent
+**POST** `/api/create-agent`
+
+Create a new Azure AI Foundry agent with MCP tool access.
+
+```json
+{
+  "name": "my-agent",
+  "instructions": "You are a helpful assistant that can use MCP tools.",
+  "allowed_tools": ["build_prompt", "sequential_thinking"]
+}
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "agent_id": "agent_1234567890_5678",
+  "name": "my-agent",
+  "mcp_server_url": "http://localhost:7071/runtime/webhooks/mcp/sse",
+  "allowed_tools": ["build_prompt", "sequential_thinking"]
+}
+```
+
+#### 2. Create Thread
+**POST** `/api/create-thread`
+
+Create a new conversation thread.
+
+**Response:**
+```json
+{
+  "success": true,
+  "thread_id": "thread_1234567890_5678"
+}
+```
+
+#### 3. Send Message
+**POST** `/api/send-message`
+
+Send a message to a thread.
+
+```json
+{
+  "thread_id": "thread_1234567890_5678",
+  "message": "Can you help me analyze this question using sequential thinking?",
+  "role": "user"
+}
+```
+
+#### 4. Run Agent
+**POST** `/api/run-agent`
+
+Execute an agent on a thread to process messages and potentially use MCP tools.
+
+```json
+{
+  "thread_id": "thread_1234567890_5678",
+  "agent_id": "agent_1234567890_5678"
+}
+```
+
+#### 5. Get Messages
+**GET** `/api/get-messages/{thread_id}`
+
+Retrieve all messages from a thread.
+
+### Usage Example
+
+You can test the Azure AI Foundry integration using the provided test script:
+
+```bash
+# Make sure the function app is running
+cd src
+func start
+
+# In another terminal, run the test script
+python test_azure_ai_foundry.py
+```
+
+The test script demonstrates:
+1. Creating an agent with MCP tools
+2. Creating a conversation thread
+3. Sending messages
+4. Running the agent to process messages
+5. Retrieving conversation history
+
+### Production-Ready Permanent Agent
+
+This system supports **permanent Azure AI Foundry agents** that are created once and reused for all conversations, providing enterprise-grade AI capabilities with MCP tool integration.
+
+#### Setup Permanent Agent
+
+1. **Create agent via Azure AI Foundry Studio** (recommended):
+   - Go to [ai.azure.com](https://ai.azure.com)
+   - Navigate to your project → Agents → Create agent
+   - Configure with MCP tools (see [Agent Setup Guide](agent_setup_guide.md))
+   - Copy the agent ID (starts with `asst_`)
+
+2. **Configure the agent ID**:
+   ```bash
+   # In local.settings.json
+   "PERMANENT_AGENT_ID": "asst_your_agent_id_here"
+   
+   # Or as environment variable for production
+   export PERMANENT_AGENT_ID="asst_your_agent_id_here"
+   ```
+
+#### Simplified Chat API
+
+Once the permanent agent is configured, use the simplified chat API:
+
+**POST** `/api/chat`
+```json
+{
+  "message": "Can you use sequential_thinking to analyze this question?",
+  "thread_id": "optional-existing-thread-id"
+}
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "thread_id": "thread_7URyTeY4iDwELbYkLN2kuPAS",
+  "message_id": "msg_1754474605_9422",
+  "run_id": "run_1754474605_1234",
+  "status": "completed",
+  "agent_id": "asst_R1vd51ZKX2orCrunoKmdMKjq",
+  "agent_name": "mcp-production-agent"
+}
+```
+
+#### Additional API Endpoints
+
+- **GET** `/api/agent-info` - Get permanent agent information
+- **GET** `/api/get-messages/{thread_id}` - Retrieve thread messages
+- **POST** `/api/create-agent` - Create additional agents (development)
+- **POST** `/api/create-thread` - Create conversation threads
+- **POST** `/api/send-message` - Send messages to threads
+- **POST** `/api/run-agent` - Execute agents on threads
+
+### Development vs Production Mode
+
+- **Development Mode**: When `PROJECT_ENDPOINT` is not configured, the system works in simulation mode using local storage
+- **Production Mode**: When properly configured with Azure AI Foundry credentials, the system uses the real Azure AI Foundry APIs
+- **Permanent Agent Mode**: Uses a pre-configured agent for all interactions, eliminating the need to create agents dynamically
+
+## Environment Variables
+
+### Azure OpenAI Configuration
+
+To use the sequential thinking tools, you need to configure Azure OpenAI credentials:
+
+**Required Azure OpenAI variables:**
+- `AZURE_OPENAI_API_KEY`: Your Azure OpenAI resource API key
+- `AZURE_OPENAI_ENDPOINT`: Your Azure OpenAI resource endpoint URL
+- `AZURE_OPENAI_DEPLOYMENT_NAME`: The name of your GPT model deployment
+- `AZURE_OPENAI_API_VERSION`: API version (default: "2025-01-01-preview")
+
+### Azure AI Foundry Configuration
+
+To use the Azure AI Foundry agent features, configure these additional variables:
+
+**Required Azure AI Foundry variables:**
+- `PROJECT_ENDPOINT`: Your Azure AI Foundry project endpoint URL
+- `MODEL_DEPLOYMENT_NAME`: The name of your model deployment (default: "gpt-4o")
+- `PERMANENT_AGENT_ID`: Your permanent agent ID (starts with "asst_")
+- `AZURE_CLIENT_ID`: Azure client ID (optional, for service principal authentication)
+- `AZURE_TENANT_ID`: Azure tenant ID (optional, for service principal authentication)
+- `AZURE_CLIENT_SECRET`: Azure client secret (optional, for service principal authentication)
+
+### Complete Configuration Example
+
+Add these to your `src/local.settings.json` for local development:
 
 ```json
 {
@@ -159,19 +320,18 @@ To use the sequential thinking tools, you need to configure Azure OpenAI credent
     "AZURE_OPENAI_API_KEY": "your-azure-openai-api-key",
     "AZURE_OPENAI_ENDPOINT": "https://your-resource.openai.azure.com/",
     "AZURE_OPENAI_API_VERSION": "2025-01-01-preview",
-    "AZURE_OPENAI_DEPLOYMENT_NAME": "your-gpt-model-deployment-name"
+    "AZURE_OPENAI_DEPLOYMENT_NAME": "your-gpt-model-deployment-name",
+    "PROJECT_ENDPOINT": "https://your-project.eastus.inference.ml.azure.com",
+    "MODEL_DEPLOYMENT_NAME": "gpt-4o",
+    "PERMANENT_AGENT_ID": "asst_your_agent_id_here",
+    "AZURE_CLIENT_ID": "",
+    "AZURE_TENANT_ID": "",
+    "AZURE_CLIENT_SECRET": ""
   }
 }
 ```
 
-
-**Required Azure OpenAI variables:**
-- `AZURE_OPENAI_API_KEY`: Your Azure OpenAI resource API key
-- `AZURE_OPENAI_ENDPOINT`: Your Azure OpenAI resource endpoint URL
-- `AZURE_OPENAI_DEPLOYMENT_NAME`: The name of your GPT model deployment
-- `AZURE_OPENAI_API_VERSION`: API version (default: "2025-01-01-preview")
-
-> **Note:** Without these credentials configured, the sequential thinking tools will return an error message indicating that Azure OpenAI is unavailable.
+> **Note:** Without the Azure OpenAI credentials configured, the sequential thinking tools will return an error message. Without the Azure AI Foundry credentials, the agent management features will work in local simulation mode only.
 
 ### MCP Inspector
 

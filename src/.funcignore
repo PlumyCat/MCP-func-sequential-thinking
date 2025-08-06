@@ -2,3 +2,10 @@
 .vscode
 local.settings.json
 __pycache__
+*.pyc
+*.pyo
+.env
+permanent_agent_config.json
+test_*.py
+create_real_agent.py
+setup_permanent_agent.py

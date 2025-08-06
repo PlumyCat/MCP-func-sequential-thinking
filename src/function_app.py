@@ -9,6 +9,10 @@ from typing import Dict, List, Any
 import azure.functions as func
 from openai import AzureOpenAI
 
+# Azure AI Foundry imports
+from azure.ai.projects import AIProjectClient
+from azure.identity import DefaultAzureCredential
+
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 # Constants for the Azure Blob Storage container, file, and blob path
@@ -26,6 +30,25 @@ CONFIG = {
 
 # Stockage des sessions en mémoire
 sessions: Dict[str, Any] = {}
+
+# === CONFIGURATION AZURE AI FOUNDRY ===
+AI_FOUNDRY_CONFIG = {
+    "PROJECT_ENDPOINT": os.environ.get("PROJECT_ENDPOINT", ""),
+    "MODEL_DEPLOYMENT_NAME": os.environ.get("MODEL_DEPLOYMENT_NAME"),
+    "MCP_SERVER_URL": "",  # Sera configuré dynamiquement
+    "MCP_SERVER_LABEL": "remote-mcp-server",
+    # Configuration de l'agent permanent
+    "PERMANENT_AGENT_ID": os.environ.get("PERMANENT_AGENT_ID", ""),
+    "PERMANENT_AGENT_CONFIG_FILE": "permanent_agent_config.json"
+}
+
+# Stockage des agents et threads en mémoire (pour le développement local)
+agents_storage: Dict[str, Any] = {}
+threads_storage: Dict[str, Any] = {}
+messages_storage: Dict[str, List[Any]] = {}
+
+# Configuration de l'agent permanent (chargée au démarrage)
+permanent_agent_config: Dict[str, Any] = {}
 
 
 class ToolProperty:
@@ -518,3 +541,693 @@ def sequential_thinking(context) -> str:
             "error": "Erreur interne du processus de pensée séquentielle",
             "details": str(e)
         })
+
+
+# === AZURE AI FOUNDRY FUNCTIONS ===
+
+class McpToolManager:
+    """Gestionnaire pour les outils MCP et leur configuration"""
+    
+    @staticmethod
+    def get_mcp_server_url(req: func.HttpRequest) -> str:
+        """Construire l'URL du serveur MCP basée sur la requête actuelle"""
+        # En local: http://localhost:7071/runtime/webhooks/mcp/sse
+        # En prod: https://<funcappname>.azurewebsites.net/runtime/webhooks/mcp/sse
+        host = req.headers.get('host', 'localhost:7071')
+        scheme = 'https' if 'azurewebsites.net' in host else 'http'
+        return f"{scheme}://{host}/runtime/webhooks/mcp/sse"
+    
+    @staticmethod
+    def get_available_tools() -> List[str]:
+        """Retourner la liste des outils MCP disponibles"""
+        return [
+            "build_prompt",
+            "sequential_thinking"
+        ]
+    
+    @staticmethod
+    def create_mcp_tool_definition(server_url: str, allowed_tools: List[str] = None) -> Dict[str, Any]:
+        """Créer la définition d'outil MCP pour Azure AI Foundry"""
+        if allowed_tools is None:
+            allowed_tools = McpToolManager.get_available_tools()
+            
+        return {
+            "type": "mcp",
+            "server_label": AI_FOUNDRY_CONFIG["MCP_SERVER_LABEL"],
+            "server_url": server_url,
+            "allowed_tools": allowed_tools
+        }
+
+
+def load_permanent_agent_config():
+    """Charger la configuration de l'agent permanent au démarrage"""
+    global permanent_agent_config
+    
+    # Priorité 1: Variable d'environnement
+    agent_id = AI_FOUNDRY_CONFIG["PERMANENT_AGENT_ID"]
+    if agent_id:
+        permanent_agent_config = {
+            "agent_id": agent_id,
+            "name": "production-agent-from-env",
+            "source": "environment_variable"
+        }
+        logging.info(f"Agent permanent chargé depuis les variables d'environnement: {agent_id}")
+        return
+    
+    # Priorité 2: Fichier de configuration
+    config_file = AI_FOUNDRY_CONFIG["PERMANENT_AGENT_CONFIG_FILE"]
+    try:
+        with open(config_file, 'r', encoding='utf-8') as f:
+            config = json.load(f)
+            if config.get("setup_completed") and config.get("agent_id"):
+                permanent_agent_config = config
+                permanent_agent_config["source"] = "config_file"
+                logging.info(f"Agent permanent chargé depuis le fichier: {config['agent_id']}")
+                return
+    except FileNotFoundError:
+        logging.warning(f"Fichier de configuration d'agent permanent non trouvé: {config_file}")
+    except json.JSONDecodeError:
+        logging.error(f"Fichier de configuration d'agent permanent corrompu: {config_file}")
+    
+    logging.warning("Aucun agent permanent configuré. Utilisation du mode création dynamique.")
+
+
+def get_permanent_agent_id() -> str:
+    """Obtenir l'ID de l'agent permanent"""
+    if not permanent_agent_config:
+        load_permanent_agent_config()
+    
+    agent_id = permanent_agent_config.get("agent_id")
+    if not agent_id:
+        raise ValueError(
+            "Aucun agent permanent configuré. "
+            "Exécutez le script setup_permanent_agent.py ou configurez PERMANENT_AGENT_ID"
+        )
+    
+    return agent_id
+
+
+def get_ai_project_client() -> AIProjectClient:
+    """Initialiser le client Azure AI Project"""
+    endpoint = AI_FOUNDRY_CONFIG["PROJECT_ENDPOINT"]
+    if not endpoint:
+        raise ValueError("PROJECT_ENDPOINT n'est pas configuré dans les variables d'environnement")
+    
+    # Utiliser ClientSecretCredential si les variables sont définies
+    client_id = os.getenv("AZURE_CLIENT_ID")
+    client_secret = os.getenv("AZURE_CLIENT_SECRET") 
+    tenant_id = os.getenv("AZURE_TENANT_ID")
+    
+    if client_id and client_secret and tenant_id:
+        from azure.identity import ClientSecretCredential
+        credential = ClientSecretCredential(
+            tenant_id=tenant_id,
+            client_id=client_id,
+            client_secret=client_secret
+        )
+        logging.info(f"Utilisation de ClientSecretCredential avec client_id: {client_id}")
+    else:
+        credential = DefaultAzureCredential()
+        logging.info("Utilisation de DefaultAzureCredential")
+    
+    return AIProjectClient(
+        endpoint=endpoint,
+        credential=credential
+    )
+
+
+# Charger la configuration de l'agent permanent au démarrage du module
+load_permanent_agent_config()
+
+
+@app.route(route="create-agent", methods=["POST"])
+def create_agent(req: func.HttpRequest) -> func.HttpResponse:
+    """Créer un nouvel agent Azure AI Foundry avec outils MCP"""
+    logging.info("Création d'un nouvel agent Azure AI Foundry")
+    
+    try:
+        # Parser les paramètres de la requête
+        req_body = req.get_json()
+        if not req_body:
+            return func.HttpResponse(
+                json.dumps({"error": "Corps de requête JSON requis"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+        
+        agent_name = req_body.get("name", "agent-mcp")
+        instructions = req_body.get("instructions", 
+            "Vous êtes un agent utile qui peut utiliser les outils MCP pour assister les utilisateurs. "
+            "Utilisez les outils fournis et votre base de connaissances pour répondre au mieux aux requêtes clients.")
+        allowed_tools = req_body.get("allowed_tools", McpToolManager.get_available_tools())
+        
+        # Construire l'URL du serveur MCP
+        mcp_server_url = McpToolManager.get_mcp_server_url(req)
+        
+        # Créer la définition d'outil MCP
+        mcp_tool_def = McpToolManager.create_mcp_tool_definition(mcp_server_url, allowed_tools)
+        
+        # Simuler la création d'agent (en développement local)
+        # En production, utiliser le vrai client Azure AI Foundry
+        if AI_FOUNDRY_CONFIG["PROJECT_ENDPOINT"]:
+            try:
+                project_client = get_ai_project_client()
+                with project_client:
+                    agents_client = project_client.agents
+                    
+                    agent = agents_client.create_agent(
+                        model=AI_FOUNDRY_CONFIG["MODEL_DEPLOYMENT_NAME"],
+                        name=agent_name,
+                        instructions=instructions,
+                        tools=[mcp_tool_def]
+                    )
+                    
+                    agent_id = agent.id
+                    logging.info(f"Agent créé avec succès: {agent_id}")
+                    
+            except Exception as e:
+                logging.warning(f"Échec de création d'agent via Azure AI Foundry: {e}")
+                # Fallback vers le stockage local pour le développement
+                agent_id = f"agent_{int(time.time())}_{random.randint(1000, 9999)}"
+        else:
+            # Mode développement local
+            agent_id = f"agent_{int(time.time())}_{random.randint(1000, 9999)}"
+        
+        # Stocker localement pour le développement
+        agent_data = {
+            "id": agent_id,
+            "name": agent_name,
+            "instructions": instructions,
+            "tools": [mcp_tool_def],
+            "mcp_server_url": mcp_server_url,
+            "allowed_tools": allowed_tools,
+            "created_at": time.time()
+        }
+        agents_storage[agent_id] = agent_data
+        
+        return func.HttpResponse(
+            json.dumps({
+                "success": True,
+                "agent_id": agent_id,
+                "name": agent_name,
+                "mcp_server_url": mcp_server_url,
+                "allowed_tools": allowed_tools
+            }),
+            status_code=201,
+            mimetype="application/json"
+        )
+        
+    except Exception as e:
+        logging.error(f"Erreur lors de la création de l'agent: {e}")
+        return func.HttpResponse(
+            json.dumps({
+                "error": "Erreur lors de la création de l'agent",
+                "details": str(e)
+            }),
+            status_code=500,
+            mimetype="application/json"
+        )
+
+
+@app.route(route="create-thread", methods=["POST"])
+def create_thread(req: func.HttpRequest) -> func.HttpResponse:
+    """Créer un nouveau thread de conversation"""
+    logging.info("Création d'un nouveau thread")
+    
+    try:
+        # Simuler la création de thread
+        thread_id = f"thread_{int(time.time())}_{random.randint(1000, 9999)}"
+        
+        if AI_FOUNDRY_CONFIG["PROJECT_ENDPOINT"]:
+            try:
+                project_client = get_ai_project_client()
+                with project_client:
+                    agents_client = project_client.agents
+                    thread = agents_client.threads.create()
+                    thread_id = thread.id
+                    logging.info(f"Thread créé via Azure AI Foundry: {thread_id}")
+                    
+            except Exception as e:
+                logging.warning(f"Échec de création de thread via Azure AI Foundry: {e}")
+                # Utiliser l'ID généré localement
+        
+        # Stocker localement
+        thread_data = {
+            "id": thread_id,
+            "created_at": time.time(),
+            "messages": []
+        }
+        threads_storage[thread_id] = thread_data
+        messages_storage[thread_id] = []
+        
+        return func.HttpResponse(
+            json.dumps({
+                "success": True,
+                "thread_id": thread_id
+            }),
+            status_code=201,
+            mimetype="application/json"
+        )
+        
+    except Exception as e:
+        logging.error(f"Erreur lors de la création du thread: {e}")
+        return func.HttpResponse(
+            json.dumps({
+                "error": "Erreur lors de la création du thread",
+                "details": str(e)
+            }),
+            status_code=500,
+            mimetype="application/json"
+        )
+
+
+@app.route(route="send-message", methods=["POST"])
+def send_message(req: func.HttpRequest) -> func.HttpResponse:
+    """Envoyer un message dans un thread"""
+    logging.info("Envoi d'un message")
+    
+    try:
+        req_body = req.get_json()
+        if not req_body:
+            return func.HttpResponse(
+                json.dumps({"error": "Corps de requête JSON requis"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+        
+        thread_id = req_body.get("thread_id")
+        message_content = req_body.get("message")
+        role = req_body.get("role", "user")
+        
+        if not thread_id or not message_content:
+            return func.HttpResponse(
+                json.dumps({"error": "thread_id et message sont requis"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+        
+        # Vérifier que le thread existe
+        if thread_id not in threads_storage:
+            return func.HttpResponse(
+                json.dumps({"error": f"Thread {thread_id} non trouvé"}),
+                status_code=404,
+                mimetype="application/json"
+            )
+        
+        # Créer le message
+        message_id = f"msg_{int(time.time())}_{random.randint(1000, 9999)}"
+        message_data = {
+            "id": message_id,
+            "thread_id": thread_id,
+            "role": role,
+            "content": message_content,
+            "created_at": time.time()
+        }
+        
+        # Ajouter au stockage local
+        if thread_id not in messages_storage:
+            messages_storage[thread_id] = []
+        messages_storage[thread_id].append(message_data)
+        
+        # Tenter d'envoyer via Azure AI Foundry si disponible
+        if AI_FOUNDRY_CONFIG["PROJECT_ENDPOINT"]:
+            try:
+                project_client = get_ai_project_client()
+                with project_client:
+                    agents_client = project_client.agents
+                    message = agents_client.messages.create(
+                        thread_id=thread_id,
+                        role=role,
+                        content=message_content
+                    )
+                    message_id = message.id
+                    logging.info(f"Message envoyé via Azure AI Foundry: {message_id}")
+                    
+            except Exception as e:
+                logging.warning(f"Échec d'envoi de message via Azure AI Foundry: {e}")
+        
+        return func.HttpResponse(
+            json.dumps({
+                "success": True,
+                "message_id": message_id,
+                "thread_id": thread_id
+            }),
+            status_code=201,
+            mimetype="application/json"
+        )
+        
+    except Exception as e:
+        logging.error(f"Erreur lors de l'envoi du message: {e}")
+        return func.HttpResponse(
+            json.dumps({
+                "error": "Erreur lors de l'envoi du message",
+                "details": str(e)
+            }),
+            status_code=500,
+            mimetype="application/json"
+        )
+
+
+@app.route(route="run-agent", methods=["POST"])
+def run_agent(req: func.HttpRequest) -> func.HttpResponse:
+    """Exécuter un agent sur un thread"""
+    logging.info("Exécution d'un agent")
+    
+    try:
+        req_body = req.get_json()
+        if not req_body:
+            return func.HttpResponse(
+                json.dumps({"error": "Corps de requête JSON requis"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+        
+        thread_id = req_body.get("thread_id")
+        agent_id = req_body.get("agent_id")
+        
+        if not thread_id or not agent_id:
+            return func.HttpResponse(
+                json.dumps({"error": "thread_id et agent_id sont requis"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+        
+        # Vérifier que l'agent et le thread existent
+        if agent_id not in agents_storage:
+            return func.HttpResponse(
+                json.dumps({"error": f"Agent {agent_id} non trouvé"}),
+                status_code=404,
+                mimetype="application/json"
+            )
+        
+        if thread_id not in threads_storage:
+            return func.HttpResponse(
+                json.dumps({"error": f"Thread {thread_id} non trouvé"}),
+                status_code=404,
+                mimetype="application/json"
+            )
+        
+        run_id = f"run_{int(time.time())}_{random.randint(1000, 9999)}"
+        
+        # Simuler l'exécution d'agent
+        # En production, utiliser le vrai client Azure AI Foundry
+        if AI_FOUNDRY_CONFIG["PROJECT_ENDPOINT"]:
+            try:
+                project_client = get_ai_project_client()
+                with project_client:
+                    agents_client = project_client.agents
+                    run = agents_client.runs.create_and_process(
+                        thread_id=thread_id,
+                        agent_id=agent_id
+                    )
+                    run_id = run.id
+                    run_status = run.status
+                    logging.info(f"Agent exécuté via Azure AI Foundry: {run_id}, statut: {run_status}")
+                    
+                    return func.HttpResponse(
+                        json.dumps({
+                            "success": True,
+                            "run_id": run_id,
+                            "status": run_status,
+                            "thread_id": thread_id,
+                            "agent_id": agent_id
+                        }),
+                        status_code=200,
+                        mimetype="application/json"
+                    )
+                    
+            except Exception as e:
+                logging.warning(f"Échec d'exécution d'agent via Azure AI Foundry: {e}")
+        
+        # Mode développement - simulation
+        return func.HttpResponse(
+            json.dumps({
+                "success": True,
+                "run_id": run_id,
+                "status": "completed",
+                "thread_id": thread_id,
+                "agent_id": agent_id,
+                "message": "Simulation d'exécution d'agent (mode développement)"
+            }),
+            status_code=200,
+            mimetype="application/json"
+        )
+        
+    except Exception as e:
+        logging.error(f"Erreur lors de l'exécution de l'agent: {e}")
+        return func.HttpResponse(
+            json.dumps({
+                "error": "Erreur lors de l'exécution de l'agent",
+                "details": str(e)
+            }),
+            status_code=500,
+            mimetype="application/json"
+        )
+
+
+@app.route(route="get-messages/{thread_id}", methods=["GET"])
+def get_messages(req: func.HttpRequest) -> func.HttpResponse:
+    """Récupérer les messages d'un thread"""
+    thread_id = req.route_params.get('thread_id')
+    logging.info(f"Récupération des messages du thread: {thread_id}")
+    
+    try:
+        if not thread_id:
+            return func.HttpResponse(
+                json.dumps({"error": "thread_id requis"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+        
+        # Vérifier que le thread existe
+        if thread_id not in threads_storage:
+            return func.HttpResponse(
+                json.dumps({"error": f"Thread {thread_id} non trouvé"}),
+                status_code=404,
+                mimetype="application/json"
+            )
+        
+        messages = messages_storage.get(thread_id, [])
+        
+        return func.HttpResponse(
+            json.dumps({
+                "success": True,
+                "thread_id": thread_id,
+                "messages": messages,
+                "count": len(messages)
+            }),
+            status_code=200,
+            mimetype="application/json"
+        )
+        
+    except Exception as e:
+        logging.error(f"Erreur lors de la récupération des messages: {e}")
+        return func.HttpResponse(
+            json.dumps({
+                "error": "Erreur lors de la récupération des messages",
+                "details": str(e)
+            }),
+            status_code=500,
+            mimetype="application/json"
+        )
+
+
+@app.route(route="chat", methods=["POST"])
+def chat_with_permanent_agent(req: func.HttpRequest) -> func.HttpResponse:
+    """API simplifiée pour discuter avec l'agent permanent"""
+    logging.info("Chat avec l'agent permanent")
+    
+    try:
+        req_body = req.get_json()
+        if not req_body:
+            return func.HttpResponse(
+                json.dumps({"error": "Corps de requête JSON requis"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+        
+        message = req_body.get("message")
+        thread_id = req_body.get("thread_id")  # Optionnel, créé automatiquement si absent
+        
+        if not message:
+            return func.HttpResponse(
+                json.dumps({"error": "Le champ 'message' est requis"}),
+                status_code=400,
+                mimetype="application/json"
+            )
+        
+        # Obtenir l'ID de l'agent permanent
+        try:
+            agent_id = get_permanent_agent_id()
+        except ValueError as e:
+            return func.HttpResponse(
+                json.dumps({
+                    "error": "Agent permanent non configuré",
+                    "details": str(e),
+                    "setup_required": True
+                }),
+                status_code=503,
+                mimetype="application/json"
+            )
+        
+        # Créer un thread si nécessaire
+        if not thread_id:
+            # Créer le thread dans Azure AI Foundry d'abord
+            if AI_FOUNDRY_CONFIG["PROJECT_ENDPOINT"]:
+                try:
+                    project_client = get_ai_project_client()
+                    with project_client:
+                        agents_client = project_client.agents
+                        thread = agents_client.threads.create()
+                        thread_id = thread.id
+                        logging.info(f"Thread créé dans Azure AI Foundry: {thread_id}")
+                except Exception as e:
+                    logging.warning(f"Échec de création de thread via Azure AI Foundry: {e}")
+                    # Fallback vers thread local
+                    thread_id = f"thread_{int(time.time())}_{random.randint(1000, 9999)}"
+            else:
+                thread_id = f"thread_{int(time.time())}_{random.randint(1000, 9999)}"
+            
+            # Stocker localement aussi
+            threads_storage[thread_id] = {
+                "id": thread_id,
+                "created_at": time.time(),
+                "messages": []
+            }
+            messages_storage[thread_id] = []
+            logging.info(f"Thread configuré: {thread_id}")
+        
+        # Vérifier que le thread existe localement
+        elif thread_id not in threads_storage:
+            return func.HttpResponse(
+                json.dumps({"error": f"Thread {thread_id} non trouvé"}),
+                status_code=404,
+                mimetype="application/json"
+            )
+        
+        # Ajouter le message utilisateur
+        message_id = f"msg_{int(time.time())}_{random.randint(1000, 9999)}"
+        message_data = {
+            "id": message_id,
+            "thread_id": thread_id,
+            "role": "user",
+            "content": message,
+            "created_at": time.time()
+        }
+        messages_storage[thread_id].append(message_data)
+        
+        # Exécuter l'agent permanent
+        run_id = f"run_{int(time.time())}_{random.randint(1000, 9999)}"
+        
+        # Simuler l'exécution de l'agent (en mode développement)
+        if AI_FOUNDRY_CONFIG["PROJECT_ENDPOINT"]:
+            try:
+                project_client = get_ai_project_client()
+                with project_client:
+                    agents_client = project_client.agents
+                    
+                    # Envoyer le message via Azure AI Foundry
+                    agents_client.messages.create(
+                        thread_id=thread_id,
+                        role="user",
+                        content=message
+                    )
+                    
+                    # Exécuter l'agent
+                    run = agents_client.runs.create_and_process(
+                        thread_id=thread_id,
+                        agent_id=agent_id
+                    )
+                    
+                    run_status = run.status
+                    logging.info(f"Agent permanent exécuté: {run.id}, statut: {run_status}")
+                    
+                    return func.HttpResponse(
+                        json.dumps({
+                            "success": True,
+                            "thread_id": thread_id,
+                            "message_id": message_id,
+                            "run_id": run.id,
+                            "status": run_status,
+                            "agent_id": agent_id,
+                            "agent_name": permanent_agent_config.get("name", "Agent permanent")
+                        }),
+                        status_code=200,
+                        mimetype="application/json"
+                    )
+                    
+            except Exception as e:
+                logging.warning(f"Échec d'exécution via Azure AI Foundry: {e}")
+        
+        # Mode développement - simulation
+        return func.HttpResponse(
+            json.dumps({
+                "success": True,
+                "thread_id": thread_id,
+                "message_id": message_id,
+                "run_id": run_id,
+                "status": "completed",
+                "agent_id": agent_id,
+                "agent_name": permanent_agent_config.get("name", "Agent permanent"),
+                "message": "Simulation d'exécution d'agent permanent (mode développement)",
+                "simulation_mode": True
+            }),
+            status_code=200,
+            mimetype="application/json"
+        )
+        
+    except Exception as e:
+        logging.error(f"Erreur lors du chat avec l'agent permanent: {e}")
+        return func.HttpResponse(
+            json.dumps({
+                "error": "Erreur lors du chat avec l'agent permanent",
+                "details": str(e)
+            }),
+            status_code=500,
+            mimetype="application/json"
+        )
+
+
+@app.route(route="agent-info", methods=["GET"])
+def get_agent_info(req: func.HttpRequest) -> func.HttpResponse:
+    """Obtenir les informations de l'agent permanent configuré"""
+    
+    try:
+        if not permanent_agent_config:
+            return func.HttpResponse(
+                json.dumps({
+                    "configured": False,
+                    "message": "Aucun agent permanent configuré",
+                    "setup_required": True
+                }),
+                status_code=200,
+                mimetype="application/json"
+            )
+        
+        # Masquer les informations sensibles
+        safe_config = {
+            "configured": True,
+            "agent_id": permanent_agent_config.get("agent_id"),
+            "name": permanent_agent_config.get("name"),
+            "source": permanent_agent_config.get("source"),
+            "allowed_tools": permanent_agent_config.get("allowed_tools", []),
+            "mcp_server_url": permanent_agent_config.get("mcp_server_url"),
+            "created_at": permanent_agent_config.get("created_at")
+        }
+        
+        return func.HttpResponse(
+            json.dumps(safe_config),
+            status_code=200,
+            mimetype="application/json"
+        )
+        
+    except Exception as e:
+        logging.error(f"Erreur lors de la récupération des infos agent: {e}")
+        return func.HttpResponse(
+            json.dumps({
+                "error": "Erreur lors de la récupération des informations",
+                "details": str(e)
+            }),
+            status_code=500,
+            mimetype="application/json"
+        )

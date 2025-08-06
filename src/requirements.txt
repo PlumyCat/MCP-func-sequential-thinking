@@ -4,3 +4,8 @@
 
 azure-functions
 openai>=1.0.0
+
+# Azure AI Foundry dependencies
+azure-ai-projects>=1.0.0
+azure-identity>=1.15.0
+python-dotenv
